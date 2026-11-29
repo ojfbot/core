@@ -2,7 +2,7 @@
 
 Read [CLAUDE.md](CLAUDE.md) for repository boundaries and working rules; they apply
 to Codex and other coding agents too. Before architectural decisions or code,
-read [the product context](domain-knowledge/frame-os-context.md). Use pnpm only.
+read [the fleet context](domain-knowledge/frame-os-context.md). Use pnpm only.
 
 Run the full `pnpm verify` before marking a PR ready and paste its summary into the PR: it
 runs every pull-request CI job locally in a Linux container, so failures show up before the PR
