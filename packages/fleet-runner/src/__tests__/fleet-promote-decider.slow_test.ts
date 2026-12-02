@@ -263,6 +263,39 @@ describe("the decider: refusals before production is touched", () => {
     expect(record(b, `promote-${op}.txt`)).toContain("approval_sha256: ");
   });
 
+  it("a record builder that is killed part way leaves the record incomplete: never published, never 'done', never PASS", async () => {
+    // A sed that, when the builder asks it for one particular line, kills the builder itself (the
+    // decider's own child that makes the record), after the lines before it were made.
+    const realSed = spawnSync("sh", ["-c", "command -v sed"], { encoding: "utf8" }).stdout.trim();
+    const killer = (b: Box, pattern: string) =>
+      writeFileSync(
+        join(b.bin, "sed"),
+        `#!/bin/sh\ncase "$*" in *"${pattern}"*)\n  d="$(cat "$FAKE_STATE/decider.pid")"; p=$$\n  while [ -n "$p" ] && [ "$p" != 1 ]; do pp="$(ps -o ppid= -p "$p" | tr -d ' ')"; if [ "$pp" = "$d" ]; then echo "$p" > "$FAKE_STATE/builder-killed"; kill -9 "$p"; break; fi; p="$pp"; done ;;\nesac\nexec ${realSed} "$@"\n`,
+        { mode: 0o755 },
+      );
+    // The pass record (its fourth line asks for the approval's words).
+    const b = box();
+    const op = newOp(b, { rev: revOf(1) });
+    killer(b, "s/^approval=//p");
+    const r = await run(b, op);
+    unlinkSync(join(b.bin, "sed"));
+    expect(existsSync(join(b.fake, "builder-killed"))).toBe(true);
+    expect(r.out).toContain("COMMITTED, RECORD INCOMPLETE");
+    expect(r.out).not.toContain("PASS production runs");
+    expect(states(b, op)).not.toContain("done");
+    expect(records(b).filter((f) => f.includes(op))).toEqual([]);
+    // The undo record (its second line asks for the reason).
+    const u = box();
+    const uop = newOp(u, { rev: revOf(1) });
+    killer(u, " undoing ");
+    const ur = await run(u, uop, { evidence: "wrong-build" });
+    unlinkSync(join(u.bin, "sed"));
+    expect(existsSync(join(u.fake, "builder-killed"))).toBe(true);
+    expect(ur.out).toContain("UNDONE, RECORD INCOMPLETE");
+    expect(states(u, uop)).not.toContain("done");
+    expect(records(u).filter((f) => f.includes(uop))).toEqual([]);
+  });
+
   it("a rehearsal is marked in both places: a throwaway control folder cannot be paired with a service root that may be production's", async () => {
     // The control folder carries the marker, the service root does not.
     const b = box({ rehearsal: true });

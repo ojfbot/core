@@ -816,7 +816,10 @@ finish_undo() {
   if [ "$p_mode" = revert ]; then fu_outcome=reverted fu_record="revert-$op.txt"; else fu_outcome=undone fu_record="undo-$op.txt"; fi
   fu_snap_jobs="$(jget_of "$u_snap" snapshot jobs)"
   # The record is made in memory and written whole by one checked writer (the guard's publish).
-  fu_text="$({
+  # Every line of it is checked (set -e), and so is the making of it as a whole: a builder that
+  # failed or was killed part way leaves the record incomplete, never published, never "done".
+  fu_ok=yes
+  fu_text="$(set -e; {
     if [ "$p_mode" = revert ]; then echo "revert $op of run $(pv target): production put back to $(prev_words)"
     else echo "undo of promote $op: production put back to $(prev_words); $(printf '%s' "$p_rev" | cut -c1-12) was NOT promoted"; fi
     echo "reason: $(jget undoing reason)"
@@ -829,8 +832,7 @@ finish_undo() {
       echo "state: the state folder was never changed. A snapshot copy this run made, if any, is left unused."
     fi
     echo "approval_sha256: $(jget spent approval)"
-  } 2>/dev/null)"
-  fu_ok=yes
+  } 2>/dev/null)" || fu_ok=no
   [ "$journal_broken" = no ] || fu_ok=no
   if [ "$fu_ok" = yes ]; then printf '%s\n' "$fu_text" | publish "$fu_record" || fu_ok=no; fi
   if [ "$fu_ok" = yes ]; then jot done "outcome=$fu_outcome" "checked=$ud_checked" "record=$fu_record" || fu_ok=no; fi
@@ -864,8 +866,10 @@ commit_records() {
     exit 4
   fi
   cr_checked="$(now)"
-  # Made in memory and written whole by one checked writer; "done" only after it is written.
-  cr_text="$({
+  # Made in memory and written whole by one checked writer; "done" only after it is written. The
+  # making is checked line by line and as a whole: a builder that failed or was killed is no record.
+  cr_ok=yes
+  cr_text="$(set -e; {
     echo "promote $op: $(prev_words) -> $(jget begun rev)"
     echo "committed: $cr_time; seen running: $cr_checked"
     echo "approval_sha256: $(jget spent approval)"
@@ -876,8 +880,8 @@ commit_records() {
     echo "to go back to $(prev_words): fleet-promote.sh revert $op --owner-approved '<the owner's yes, naming $op>'"
     echo "  An owner-run command: it sets aside every job accepted since this promote. No agent runs it without the owner's yes naming this run."
     if [ "$u_prev" = container ]; then echo "  The hand-started container stays stopped for that; the owner may remove it once a revert is no longer wanted."; fi
-  } 2>/dev/null)"
-  if printf '%s\n' "$cr_text" | publish "promote-$op.txt" && jot done outcome=pass "checked=$cr_checked" "record=promote-$op.txt"; then
+  } 2>/dev/null)" || cr_ok=no
+  if [ "$cr_ok" = yes ] && printf '%s\n' "$cr_text" | publish "promote-$op.txt" && jot done outcome=pass "checked=$cr_checked" "record=promote-$op.txt"; then
     say "PASS production runs $(jget begun rev) (committed $cr_time, seen running $cr_checked; record: promote-records/promote-$op.txt)"
     exit 0
   fi
@@ -895,12 +899,13 @@ close_unchanged() {
   shift
   say "REFUSED $*"
   say "nothing was changed in production"
-  cu_text="$({
+  cu_ok=yes
+  cu_text="$(set -e; {
     echo "operation $op: nothing was changed in production"
     echo "reason: $cu_reason ($*)"
     echo "the owner's yes was $(if jhas spent; then echo spent; else echo not spent; fi)"
-  } 2>/dev/null)"
-  if printf '%s\n' "$cu_text" | publish "undo-$op.txt" && jot done outcome=unchanged "reason=$cu_reason" "seq=${seq:-0}" "record=undo-$op.txt"; then exit 1; fi
+  } 2>/dev/null)" || cu_ok=no
+  if [ "$cu_ok" = yes ] && printf '%s\n' "$cu_text" | publish "undo-$op.txt" && jot done outcome=unchanged "reason=$cu_reason" "seq=${seq:-0}" "record=undo-$op.txt"; then exit 1; fi
   say "  (the journal or the record could not be written; run recover for $op to close it)"
   exit 3
 }
