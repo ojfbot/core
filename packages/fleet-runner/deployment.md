@@ -612,7 +612,11 @@ look: a process can close it and live on. A process that leaves the group
 cannot be seen this way; if it kept the pipe the guard reports a step that
 could not be ended, and otherwise nothing knows of it, which is why no decision
 rests on a client having ended. The step's group is recorded in the run folder
-before the step starts; in an undo a step runs even if that record could not be
+before the step starts, inside the step's own bound: its start time is looked up
+for at most 2 seconds, and recorded as unknown if `ps` does not answer (a
+group with that number then always counts as this one). Every look with `ps`,
+here and when `recover` asks what still runs, is read without blocking and ends
+with its time; in an undo a step runs even if that record could not be
 written (the disk may be the problem), and then relies on the lock, which the
 guard holds until the step's group is gone, and on the undo looking at the
 engine's state after each step. The decider, the guard and the engine client
