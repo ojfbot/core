@@ -473,13 +473,16 @@ perl "$d/guard.pl" detach "$d/decider.out" -- sh "$d/decider.sh" run "$2" > /dev
     # The journal is read by the decider's own checked reader (the guard): complete lines only (a
     # line without its line break was never written), every one a record. Its status comes back
     # with it: a read that failed is not "no line yet", and a line that is not a record is refused.
+    # The decider's output may not exist yet (it has not begun): absent is read as absent, while
+    # one that is there but cannot be read fails the whole read (set -e), as before.
     if lines="$(nas 'rc=0
 j="$(perl "$1/promote-runs/$2/guard.pl" journals "$1/promote-runs")" || rc=$?
 printf "%s\n" "$j" | sed -n "s/^$2 //p"
 echo "=====RC $rc"
 printf "%s\n" "$j" | sed -n "s/^BAD //p" | head -n 1
 echo "=====OUT"
-cat "$1/promote-runs/$2/decider.out" 2>/dev/null
+o="$1/promote-runs/$2/decider.out"
+if [ -e "$o" ] || [ -L "$o" ]; then cat "$o"; fi
 exit 0' "$NAS_PROD_DIR" "$op" 2>/dev/null)" && [[ "$lines" == *"=====RC "*"=====OUT"* ]]; then
       [ "$unreachable" != said ] || say "the server answers again"
       unreachable=no

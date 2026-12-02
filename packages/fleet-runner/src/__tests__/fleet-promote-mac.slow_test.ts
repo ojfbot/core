@@ -341,6 +341,26 @@ describe("fleet-promote.sh when what it reads cannot be trusted", () => {
     expect(r.status).toBe(1);
   });
 
+  it("the decider's output not there yet is read as absent: a start that never arrived is 'did not begin' within its bound, never 'cannot reach the server' (the server side under dash)", async () => {
+    const e = await setup();
+    const head = headRev(e);
+    // The call that starts the decider is lost; every other call goes through.
+    setSsh(e, ['fail_match=detach "$d/decider.out"']);
+    const m = promoteAsync(e, [head, "--owner-approved", yes(head)]);
+    for (let i = 0; i < 1200 && m.status() === null; i++) await sleep(100);
+    const ended = m.status() !== null;
+    if (!ended) {
+      process.kill(-m.pid, "SIGKILL");
+      await m.done;
+    }
+    setSsh(e, []);
+    expect(ended).toBe(true);
+    expect(m.out()).toContain("REFUSED the decider did not begin: nothing was changed in production by this run.");
+    expect(m.out()).not.toContain("cannot reach the server");
+    expect(m.out()).not.toMatch(/^PASS run /m);
+    expect(journal(e.box, lastOp(e))).toEqual([]);
+  });
+
   it("'record incomplete' with the journal's 'stopped' line lost: the Mac prints the decider's whole warning, that recover will restart production", async () => {
     const e = await setup();
     const head = headRev(e);
