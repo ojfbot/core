@@ -493,6 +493,42 @@ describe("fleet-promote-guard.pl when what it reads fails", () => {
     expect((Date.now() - t1) / 1000).toBeLessThan(5);
   });
 
+  it("a look at a step's start time (for its record) that never answers holds nothing past the bound: the start time is recorded as unknown", () => {
+    // ps answers every question at once except the one for a start time (lstart), which hangs.
+    const realPs = spawnSync("sh", ["-c", "command -v ps"], { encoding: "utf8" }).stdout.trim();
+    mkdirSync(join(box, "lstartps"));
+    writeFileSync(
+      join(box, "lstartps", "ps"),
+      `#!/bin/sh\nexec 2>/dev/null\ncase "$*" in *lstart*) exec sleep 30 ;; esac\nexec ${realPs} "$@"\n`,
+    );
+    chmodSync(join(box, "lstartps", "ps"), 0o755);
+    const t0 = Date.now();
+    const r = dash(`PATH="$B/lstartps:$PATH" perl "$G" bound --note "$B/groups" probe 5 1 -- sleep 1 > /dev/null; echo "status=$?"`);
+    const secs = (Date.now() - t0) / 1000;
+    expect(r.out).toContain("status=0");
+    expect(secs).toBeLessThan(6);
+    expect(readFileSync(join(box, "groups"), "utf8")).toMatch(/^\d+ unknown probe\n$/);
+    // And groups-alive, asked about that record, cannot be held by it either: it answers within its own time.
+    const t1 = Date.now();
+    dash(`PATH="$B/lstartps:$PATH" perl "$G" groups-alive "$B/groups"; echo "status=$?"`);
+    expect((Date.now() - t1) / 1000).toBeLessThan(15);
+  });
+
+  it("groups-alive says 'none ran' only when its record is truly absent: a folder that cannot be searched is 'cannot tell' (2)", () => {
+    mkdirSync(join(box, "locked"));
+    writeFileSync(join(box, "locked", "groups"), "12345 unknown copy\n");
+    chmodSync(join(box, "locked"), 0o000);
+    try {
+      expect(dash(`perl "$G" groups-alive "$B/locked/groups"; echo "status=$?"`).out).toContain("status=2");
+      // A path through something that is not a folder cannot be looked up either.
+      writeFileSync(join(box, "plain"), "x");
+      expect(dash(`perl "$G" groups-alive "$B/plain/groups"; echo "status=$?"`).out).toContain("status=2");
+    } finally {
+      chmodSync(join(box, "locked"), 0o755);
+    }
+    expect(dash(`perl "$G" groups-alive "$B/none"; echo "status=$?"`).out).toContain("status=0");
+  });
+
   it("a listing of the operations that fails part way is a failed read (4), never 'no journal'", () => {
     mkdirSync(join(box, "runs", "20260101T000001Z-1"), { recursive: true });
     writeFileSync(join(box, "runs", "20260101T000001Z-1", "journal"), "2026-01-01T00:00:01Z begun seq=1\n2026-01-01T00:00:02Z spent approval=x\n");

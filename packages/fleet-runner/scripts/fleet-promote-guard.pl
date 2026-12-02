@@ -144,11 +144,48 @@ sub append_line {
   close($fh) or return 0;
   return flush_path(folder_of($file));
 }
+# read_until <until> cmd..: cmd's whole output, read and collected without ever blocking past
+# <until> (a time on mono). undef if it is not answered in time, fails, or ends without a line
+# break: such a look says nothing. cmd is killed if it is still there.
+sub read_until {
+  my ($until, @cmd) = @_;
+  return undef if mono() >= $until;
+  my $kid = open(my $ps, '-|', @cmd) or return undef;
+  my ($out, $done) = ('', 0);
+  while (1) {
+    my $left = $until - mono();
+    last if $left <= 0;
+    my $bits = '';
+    vec($bits, fileno($ps), 1) = 1;
+    my $n = select($bits, undef, undef, $left);
+    if ($n < 0) { next if $!{EINTR}; last }
+    next if $n == 0;
+    my $got = sysread($ps, $out, 65536, length($out));
+    if (!defined $got) { next if $!{EINTR}; last }
+    if ($got == 0) { $done = 1; last }
+  }
+  if (!$done) { kill('KILL', $kid); close($ps); return undef }
+  # Collected without blocking, inside the same time: one that closed its output and lives on
+  # must not hold the caller either.
+  my $st;
+  while (1) {
+    my $w = waitpid($kid, WNOHANG);
+    if ($w == $kid) { $st = $?; last }
+    if ($w == -1 || mono() >= $until) {
+      kill('KILL', $kid);
+      close($ps);
+      return undef;
+    }
+    select(undef, undef, undef, 0.02);
+  }
+  close($ps);    # its process is already collected: this only closes the pipe
+  return undef unless $st == 0 && $out =~ /\n\z/;
+  return $out;
+}
+# start_time_of <pid> <until>: when <pid> started, by ps, within <until>; '' if that is not known.
 sub start_time_of {
-  my ($pid) = @_;
-  open(my $ps, '-|', 'ps', '-o', 'lstart=', '-p', $pid) or return '';
-  my $t = <$ps> // '';
-  close($ps);
+  my ($pid, $until) = @_;
+  my $t = read_until($until, 'ps', '-o', 'lstart=', '-p', $pid) // '';
   $t =~ s/^\s+|\s+$//g;
   $t =~ s/\s+/_/g;
   return $t;
@@ -240,8 +277,14 @@ if ($mode eq 'bound') {
   close($in_r) if defined $bytes;
   # From here on the step may run: if the clock fails now, it is ended and that is said (125).
   $clock_failed = sub { print STDERR "FATAL the monotonic clock cannot be read: the step was ended\n"; kill('KILL', -$pid); kill('KILL', $pid); exit 125 };
+  # The step's time starts here: recording it, and the look at its start time, are inside it.
+  my $deadline = mono() + $secs;
   if (defined $note_file) {
-    my $ok = append_line($note_file, "$pid " . (start_time_of($pid) || 'unknown') . " $note_label");
+    # The start time is looked up for a short while only, never past the bound: if ps does not
+    # answer, it is recorded as unknown (then any group with that number counts as this one).
+    my $st_until = mono() + 2;
+    $st_until = $deadline if $deadline < $st_until;
+    my $ok = append_line($note_file, "$pid " . (start_time_of($pid, $st_until) || 'unknown') . " $note_label");
     if (!$ok && !$soft) {
       # The child has run nothing yet and is this process's own: ending it is exact.
       kill('KILL', $pid);
@@ -283,37 +326,8 @@ if ($mode eq 'bound') {
   # list): never "ended".
   my $state = sub {
     my ($until) = @_;
-    return () if mono() >= $until;
-    my $kid = open(my $ps, '-|', 'ps', '-A', '-o', 'pid=,pgid=,stat=') or return ();
-    my ($out, $done) = ('', 0);
-    while (1) {
-      my $left = $until - mono();
-      last if $left <= 0;
-      my $bits = '';
-      vec($bits, fileno($ps), 1) = 1;
-      my $n = select($bits, undef, undef, $left);
-      if ($n < 0) { next if $!{EINTR}; last }
-      next if $n == 0;
-      my $got = sysread($ps, $out, 65536, length($out));
-      if (!defined $got) { next if $!{EINTR}; last }
-      if ($got == 0) { $done = 1; last }
-    }
-    if (!$done) { kill('KILL', $kid); close($ps); return () }
-    # Collected without blocking, inside the same deadline: a ps that closed its output and lives
-    # on must not hold this helper past the bound either.
-    my $st;
-    while (1) {
-      my $w = waitpid($kid, WNOHANG);
-      if ($w == $kid) { $st = $?; last }
-      if ($w == -1 || mono() >= $until) {
-        kill('KILL', $kid);
-        close($ps);
-        return ();
-      }
-      select(undef, undef, undef, 0.02);
-    }
-    close($ps);    # its process is already collected: this only closes the pipe
-    return () unless $st == 0 && $out =~ /\n\z/;
+    my $out = read_until($until, 'ps', '-A', '-o', 'pid=,pgid=,stat=');
+    return () unless defined $out;
     my ($live, $leader) = (0, 'unseen');
     for my $row (split(/\n/, $out)) {
       my ($p, $g, $st) = split(' ', $row);
@@ -338,7 +352,6 @@ if ($mode eq 'bound') {
     if (defined $got && $got == 0) { $eof = 1 }
     elsif (defined $got && $got > 0) { $unstarted = 1 }
   };
-  my $deadline = mono() + $secs;
   my ($finished, $leader_out_at, $look_at) = (0, undef, 0);
   $chld = 0;
   while (1) {
@@ -462,7 +475,8 @@ if ($mode eq 'sync-path') {
 if ($mode eq 'groups-alive') {
   my ($file) = @ARGV;
   usage() unless defined $file && @ARGV == 1;
-  exit 0 unless -e $file;
+  # "Nothing ran" only when the record is truly absent; any other failed lookup cannot tell (2).
+  if (!lstat($file)) { exit 0 if $!{ENOENT}; exit 2 }
   open(my $fh, '<', $file) or exit 2;
   # Read to its end or not at all: a read that fails is not the end of the file (2).
   my $text = '';
@@ -483,26 +497,28 @@ if ($mode eq 'groups-alive') {
     $start{$g} = $t;
   }
   my @live;
+  # Every look with ps here is bounded too: 10 seconds for all of them. One that does not answer
+  # says nothing, which counts the group as alive (a start time not known is never "another one").
+  my $ga_until = mono() + 10;
   for my $g (sort { $a <=> $b } keys %label) {
     next unless kill(0, -$g) || $!{EPERM};
     # A process with this very number that started at another time is a later, unrelated one: the
     # number is only given out again once nothing of the recorded group is left.
-    my $now = start_time_of($g);
+    my $now = start_time_of($g, $ga_until);
     next if $now ne '' && $start{$g} ne 'unknown' && $now ne $start{$g};
     push @live, $g;
   }
   exit 0 unless @live;
   my %members;
-  open(my $ps, '-|', 'ps', '-eo', 'pid=,pgid=,comm=') or exit 2;
-  while (my $row = <$ps>) {
+  # Who they are, for the message only: if ps does not answer in time, they are named "unknown".
+  my $listing = read_until($ga_until, 'ps', '-eo', 'pid=,pgid=,comm=') // '';
+  for my $row (split(/\n/, $listing)) {
     my ($p, $g, $c) = split(' ', $row, 3);
     next unless defined $c && exists $label{$g};
-    chomp $c;
     $c =~ s{^.*/}{};
     $c =~ s/[^A-Za-z0-9._+-]//g;
     push @{ $members{$g} }, "$p " . ($c || 'unknown');
   }
-  close($ps);
   print "group $_ ($label{$_}): " . join(', ', @{ $members{$_} || ['unknown'] }) . "\n" for @live;
   exit 1;
 }
